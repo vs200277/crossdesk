@@ -24,6 +24,14 @@ package("slint")
     add_patches("1.17.1", path.join(os.scriptdir(), "patches/1.17.1-native-file-drop.patch"),
         "c325ca392d83b4689977406730904bcb15cd9d9afb9b3630d9b004da4d52afe7")
 
+    -- Slint #14281 (1.17.1): the timer frame throttle asks winit for a frame
+    -- unconditionally on every timer tick, so each UI change renders twice.
+    -- On Windows flip-model GL drivers (e.g. AMD) the extra unowed frame can
+    -- present a discarded buffer and flicker when the stream toolbar repaints.
+    -- Port of the upstream fix slint-ui/slint#14282.
+    add_patches("1.17.1", path.join(os.scriptdir(), "patches/1.17.1-frame-throttle-double-draw.patch"),
+        "d41c0162d424fa227cd420e2273380aec14a2e8a05615f0802ae8954b77fe07a")
+
     if is_plat("windows", "linux") then
         add_configs("video_redraw", {description = "Queue externally paced stream frames directly", default = true, type = "boolean", readonly = true})
         add_patches("1.17.1", path.join(os.scriptdir(), "patches/1.17.1-video-redraw.patch"),
