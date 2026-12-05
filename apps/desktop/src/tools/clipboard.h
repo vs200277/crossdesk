@@ -30,6 +30,17 @@ class Clipboard {
 
   static bool HasText();
 
+  // Image clipboard support (implemented on Windows; other platforms return
+  // false/empty). PNG is the transport encoding; the OS format is CF_DIB.
+  // Main/UI thread only, like the text and file accessors.
+  static bool HasImage();
+  // Encoded PNG bytes of the current clipboard image, if any.
+  static std::optional<std::string> GetImagePng();
+  // Writes the image to the OS clipboard. When `canonical` is non-null it
+  // receives the PNG bytes a later GetImagePng() will yield, so callers can
+  // recognize their own write during the next change poll.
+  static bool SetImagePng(const std::string& png, std::string* canonical = nullptr);
+
   // Main/UI thread only. File paths are UTF-8; a nonempty list takes precedence
   // over a file manager's accompanying text representation. No move/delete.
   static std::optional<std::vector<std::string>> GetFiles();
