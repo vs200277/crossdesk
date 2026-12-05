@@ -24,9 +24,14 @@ inline constexpr char kFileStream[] = "file";
 inline constexpr char kFileFeedbackStream[] = "file_feedback";
 inline constexpr char kClipboardStream[] = "clipboard";
 inline constexpr char kClipboardFilesStream[] = "clipboard_files";
+inline constexpr char kClipboardImageStream[] = "clipboard_images";
 
 inline constexpr std::size_t kFileChunkSize = 64 * 1024;
 inline constexpr std::size_t kMaxClipboardBytes = 128 * 1024;
+// PNG clipboard payloads ride on their own reliable ordered stream. The limit
+// bounds a 4K screenshot's worst case with headroom for the chunk headers.
+inline constexpr std::size_t kMaxClipboardImageBytes = 32 * 1024 * 1024;
+inline constexpr std::size_t kClipboardImageChunkBytes = 60 * 1024;
 
 }  // namespace crossdesk
 
