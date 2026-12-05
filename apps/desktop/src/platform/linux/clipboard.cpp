@@ -168,6 +168,12 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles() {
 
 uint64_t Clipboard::ChangeCount() { return 0; }
 
+// Image clipboard sync is Windows-only for now; Linux can adopt the same
+// transport once a target MIME (image/png) offer handler exists.
+bool Clipboard::HasImage() { return false; }
+std::optional<std::string> Clipboard::GetImagePng() { return std::nullopt; }
+bool Clipboard::SetImagePng(const std::string&, std::string*) { return false; }
+
 bool Clipboard::SetFiles(const std::vector<std::string>& paths) {
   if (paths.empty()) return false;
   struct Payload { std::string uri, gnome; };
