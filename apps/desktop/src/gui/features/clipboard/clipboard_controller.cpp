@@ -12,6 +12,7 @@
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 #include "web_clipboard_protocol.h"
+#include "stream_names.h"
 #include "clipboard.h"
 
 namespace crossdesk {
@@ -62,6 +63,8 @@ void ClipboardController::Initialize(bool sync_enabled) {
   last_files_.clear();
   local_files_ = false;
   deferred_file_session_.reset();
+  last_image_.reset();
+  ResetImageAssembly();
 
   sync_generation_.store(sync_enabled ? ++next_sync_generation_ : 0);
   events_enabled_.store(true, std::memory_order_release);
@@ -75,6 +78,8 @@ void ClipboardController::SetSyncEnabled(bool enabled) {
   local_files_ = false;
   deferred_local_session_.reset();
   deferred_file_session_.reset();
+  last_image_.reset();
+  ResetImageAssembly();
   if (enabled) {
     const auto update = PendingLocalUpdate();
     sync_generation_.store(++next_sync_generation_);
@@ -89,7 +94,9 @@ void ClipboardController::SetSyncEnabled(bool enabled) {
   {
     std::lock_guard lock(pending_mutex_);
     pending_remote_text_.reset();
+    pending_remote_image_.reset();
     pending_allowed_ = {};
+    pending_image_allowed_ = {};
     write.swap(pending_complete_);
     reads.swap(pending_reads_);
     pending_files_.reset();
@@ -256,8 +263,7 @@ void ClipboardController::ReceiveWeb(const char* data, size_t size,
 }
 
 int ClipboardController::SendToController(const std::string& remote_id,
-                                          const std::string& text) {
-  std::shared_ptr<WebSession> session;
+                                          const std::string& text) {  std::shared_ptr<WebSession> session;
   {
     std::lock_guard lock(web_sessions_mutex_);
     const auto found = web_sessions_.find(remote_id);
@@ -298,6 +304,181 @@ void ClipboardController::ReceiveNativeText(const char* data, size_t size, const
   };
   TryQueueRemoteText(generation, std::move(value.text), viewer ? remote : std::string{},
                      {}, std::move(allowed));
+}
+
+void ClipboardController::ResetImageAssembly() {
+  std::lock_guard lock(pending_mutex_);
+  ResetImageAssemblyLocked();
+}
+
+void ClipboardController::ResetImageAssemblyLocked() {
+  image_assembly_.clear();
+  image_assembly_total_ = 0;
+  image_assembly_remote_.clear();
+}
+
+void ClipboardController::ReceiveImage(const char* data, size_t size,
+                                       const std::string& remote_id,
+                                       PeerEventHandler* source) {
+  namespace clip = web_clipboard;
+  const auto generation = sync_generation_.load();
+  if (!generation || !events_enabled_.load() || !data ||
+      size < clip::kHeaderBytes ||
+      size > clip::kHeaderBytes + kClipboardImageChunkBytes ||
+      (source && !source->DataAllowed()))
+    return;
+  const auto viewer = owner_.FindRemoteSession(remote_id);
+  const auto input = viewer ? viewer->input_generation_.load() : 0;
+  if (viewer && !viewer->CanSyncClipboard()) return;
+  if (!viewer && !owner_.IsAuthorizedController(remote_id)) return;
+
+  const auto kind = clip::Read32(data);
+  const auto total = clip::Read32(data + 8);
+  const auto offset = clip::Read32(data + 12);
+  const size_t payload = size - clip::kHeaderBytes;
+  std::optional<std::string> png;
+  std::function<void(bool)> superseded;
+  {
+    std::lock_guard lock(pending_mutex_);
+    if (kind != clip::kImage || !total || total > kMaxClipboardImageBytes ||
+        payload == 0 || payload > total - offset)
+      return;
+    if (offset == 0) {
+      // A new offset-zero frame supersedes any partially assembled value.
+      image_assembly_.clear();
+      image_assembly_total_ = total;
+      image_assembly_remote_ = remote_id;
+    } else if (remote_id != image_assembly_remote_ ||
+               total != image_assembly_total_ ||
+               offset != image_assembly_.size()) {
+      // Stale or interleaved chunk on the ordered channel; only a fresh
+      // offset-zero frame can restart assembly.
+      return;
+    }
+    image_assembly_.append(data + clip::kHeaderBytes, payload);
+    if (image_assembly_.size() != total) return;
+    png = std::move(image_assembly_);
+    ResetImageAssemblyLocked();
+
+    // The newest clipboard value wins: an image drop-in replaces a pending
+    // text write from an earlier clipboard state, and vice versa.
+    if (pending_remote_text_) {
+      pending_remote_text_.reset();
+      superseded = std::move(pending_complete_);
+      pending_allowed_ = {};
+    }
+    std::weak_ptr<gui_detail::RemoteSession> connection = viewer;
+    pending_remote_image_ = std::move(*png);
+    png.reset();
+    pending_image_remote_id_ = remote_id;
+    pending_image_session_ = viewer;
+    pending_image_generation_ = input;
+    pending_image_allowed_ = [this, remote_id, viewer, input, connection] {
+      if (viewer) {
+        return !connection.expired() && viewer->CanSyncClipboard() &&
+               viewer->input_generation_.load() == input;
+      }
+      return owner_.IsAuthorizedController(remote_id);
+    };
+  }
+  if (superseded) superseded(false);
+
+  SDL_Event event{};
+  event.type = event_type_;
+  if (event_type_ != 0 && !SDL_PushEvent(&event)) {
+    // ApplyPendingImage also drains the pending value after the wait timeout.
+    LOG_WARN("Failed to wake SDL loop for remote clipboard image: {}",
+             SDL_GetError());
+  }
+}
+
+void ClipboardController::ApplyPendingImage() {
+  if (!sync_generation_.load()) return;
+  std::optional<std::string> png;
+  std::string source_id;
+  std::weak_ptr<gui_detail::RemoteSession> source_session;
+  uint64_t generation = 0;
+  std::function<bool()> allowed;
+  {
+    std::lock_guard lock(pending_mutex_);
+    png.swap(pending_remote_image_);
+    source_id.swap(pending_image_remote_id_);
+    source_session.swap(pending_image_session_);
+    generation = pending_image_generation_;
+    allowed.swap(pending_image_allowed_);
+  }
+  if (!png) return;
+  if (!source_id.empty()) {
+    auto props = owner_.FindRemoteSession(source_id);
+    if (!props || props != source_session.lock() || !props->CanSyncClipboard() ||
+        props->input_generation_.load() != generation)
+      return;
+  }
+  if (allowed && !allowed()) return;
+
+  std::string canonical;
+  SetLocalImageWithoutSync(std::move(*png), &canonical);
+}
+
+bool ClipboardController::SetLocalImageWithoutSync(const std::string& png,
+                                                   std::string* canonical) {
+  ClearFileOffer();
+  if (!Clipboard::SetImagePng(png, canonical)) {
+    LOG_ERROR("Failed to write clipboard image: {} bytes", png.size());
+    return false;
+  }
+  // Remember the normalized bytes so the next change poll recognizes our own
+  // write instead of echoing it back to the peers (clipboard feedback loop).
+  last_image_ = (canonical && !canonical->empty()) ? *canonical : png;
+  ++clipboard_revision_;
+  last_text_.clear();
+  last_files_.clear(); local_files_ = false;
+  deferred_file_session_.reset();
+  deferred_local_session_.reset();
+  SendLocalFiles(true);
+  return true;
+}
+
+void ClipboardController::SendImageToPeers(const std::string& png) {
+  auto send_viewer = [&png](const gui_detail::RemoteSession& viewer) {
+    return viewer.peer_ && web_clipboard::SendImage(
+        png,
+        [&viewer](std::string_view frame) {
+          return MiniRtcSendReliableDataFrame(viewer.peer_, frame.data(),
+                                              frame.size(),
+                                              kClipboardImageStream) == 0;
+        },
+        kMaxClipboardImageBytes, kClipboardImageChunkBytes);
+  };
+
+  std::shared_lock lock(owner_.remote_sessions_mutex_);
+  for (const auto& [remote_id, props] : owner_.remote_sessions_) {
+    if (!props || !props->clipboard_sync_enabled_ || !ConnectedViewer(*props))
+      continue;
+    // Unlike text, images are not held back for an unfocused stream window;
+    // the copy is only published to the currently focused session.
+    if (!props->clipboard_focused_) continue;
+    if (!send_viewer(*props))
+      LOG_WARN("Failed to send clipboard image to viewer {}", remote_id);
+  }
+
+  lock.unlock();
+  SendImageToControllers(png);
+}
+
+void ClipboardController::SendImageToControllers(const std::string& png) {
+  for (const auto& id : owner_.ConnectedControllers()) {
+    if (!owner_.IsAuthorizedController(id)) continue;
+    const bool sent = web_clipboard::SendImage(
+        png,
+        [&id, this](std::string_view frame) {
+          return owner_.SendControllerData(id, frame.data(), frame.size(),
+                                           kClipboardImageStream) == 0;
+        },
+        kMaxClipboardImageBytes, kClipboardImageChunkBytes);
+    if (!sent)
+      LOG_WARN("Failed to send clipboard image to controller {}", id);
+  }
 }
 
 bool ClipboardController::TryQueueRemoteText(uint64_t generation, std::string text,
@@ -357,6 +538,7 @@ void ClipboardController::ApplyPendingRemoteText() {
   }
   ApplyPendingWrite();
   ApplyPendingFiles();
+  ApplyPendingImage();
   std::deque<std::function<void(std::optional<std::string>)>> reads;
   {
     std::lock_guard lock(pending_mutex_);
@@ -416,6 +598,7 @@ bool ClipboardController::SetLocalTextWithoutSync(std::string text) {
   // Record the write before SDL delivers its clipboard update event.
   last_text_ = std::move(text);
   ++clipboard_revision_;
+  last_image_.reset();
   last_files_.clear(); local_files_ = false;
   deferred_file_session_.reset();
   SendLocalFiles(true);
@@ -502,6 +685,40 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
     last_files_.clear(); local_files_ = false; deferred_file_session_.reset();
     SendLocalFiles(true);
   }
+#if defined(_WIN32)
+  // An image copy (screenshots, "copy image") carries no text or files, so it
+  // must be detected before the text-only snapshot below.
+  if (Clipboard::HasImage()) {
+    oversized_text_bytes_ = 0;
+    const bool image_new_copy =
+        change ? change != sampled_change_ : update == LocalUpdate::ExternalChange;
+    auto png = Clipboard::GetImagePng();
+    sampled_change_ = change;
+    if (!png || png->empty() || png->size() > kMaxClipboardImageBytes) {
+      if (!baseline && (image_new_copy || last_image_)) ++clipboard_revision_;
+      last_image_.reset();
+      last_text_.clear();
+      deferred_local_session_.reset();
+      return;
+    }
+    if (*png == last_image_) return;
+    last_image_ = std::move(png);
+    last_text_.clear();
+    last_files_.clear(); local_files_ = false;
+    deferred_file_session_.reset();
+    deferred_local_session_.reset();
+    if (baseline) return;
+    ++clipboard_revision_;
+    SendImageToPeers(*last_image_);
+    return;
+  }
+  if (last_image_) {
+    // The clipboard no longer holds an image; forget the baseline so a later
+    // identical copy still propagates.
+    last_image_.reset();
+    if (!baseline) ++clipboard_revision_;
+  }
+#endif
   if (!SDL_HasClipboardText()) {
     oversized_text_bytes_ = 0;
     sampled_change_ = change;
