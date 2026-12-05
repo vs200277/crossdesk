@@ -1,0 +1,44 @@
+--- a/internal/backends/winit/frame_throttle.rs
++++ b/internal/backends/winit/frame_throttle.rs
+@@ -57,32 +57,24 @@
+         let interval =
+             std::time::Duration::from_millis((1000 * 1000) / refresh_interval_millihertz);
+         self.timer.start(TimerMode::Repeated, interval, move || {
+-            redraw_now(&window_adapter);
+-
+             let Some(timer) = timer.upgrade() else { return };
+             let Some(window_adapter) = window_adapter.upgrade() else { return };
+ 
+-            let keep_running = window_adapter.pending_redraw();
+-
+-            if timer.running() {
+-                if !keep_running {
+-                    timer.stop();
++            // Only ask winit for a frame while one is still owed. The redraw
++            // request is asynchronous on Windows, so asking unconditionally
++            // renders every change twice, which flashes on flip-model GL
++            // drivers (slint-ui/slint#14281, fixed upstream in #14282).
++            if window_adapter.pending_redraw() {
++                if let Some(winit_window) = window_adapter.winit_window() {
++                    winit_window.request_redraw();
+                 }
+-            } else if keep_running {
+-                timer.restart();
++            } else {
++                timer.stop();
+             }
+         });
+     }
+ }
+ 
+-fn redraw_now(window_adapter: &Weak<WinitWindowAdapter>) {
+-    let Some(winit_window) = window_adapter.upgrade().and_then(|adapter| adapter.winit_window())
+-    else {
+-        return;
+-    };
+-    winit_window.request_redraw();
+-}
+-
+ struct WinitBasedFrameThrottle;
+ 
+ impl WinitBasedFrameThrottle {
