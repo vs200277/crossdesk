@@ -25,6 +25,10 @@ inline constexpr size_t kChunkBytes = 16 * 1024;
 inline constexpr uint32_t kText = 1, kApplied = 2, kRejected = 3;
 inline constexpr uint32_t kHello = 4, kReady = 5;
 inline constexpr uint32_t kRead = 6, kEmpty = 7, kClear = 8;
+// Native-to-native image clipboard frames use the same 16-byte header layout
+// on their own stream ("clipboard_images"). Unlike kText, the payload is
+// binary PNG data and is never routed through Assembler/ValidText.
+inline constexpr uint32_t kImage = 9;
 
 inline uint32_t Read32(const char* data) {
   const auto* p = reinterpret_cast<const unsigned char*>(data);
@@ -83,6 +87,21 @@ bool SendText(std::string_view text, uint32_t id, size_t message_limit,
   for (size_t offset = 0; offset < text.size(); offset += chunk) {
     if (!send(Frame(kText, id, uint32_t(text.size()), uint32_t(offset),
                     text.substr(offset, chunk)))) return false;
+  }
+  return true;
+}
+
+// Chunked binary payload for the native "clipboard_images" stream. Chunks
+// arrive in order on the reliable channel and are reassembled by the receiver;
+// a receiver reset discards progress when the sender restarts at offset zero.
+template <typename Send>
+bool SendImage(std::string_view png, Send send, size_t limit,
+               size_t chunk = kChunkBytes * 4) {
+  if (png.empty() || png.size() > limit || chunk <= kHeaderBytes) return false;
+  for (size_t offset = 0; offset < png.size(); offset += chunk) {
+    if (!send(Frame(kImage, 0, uint32_t(png.size()), uint32_t(offset),
+                    png.substr(offset, chunk))))
+      return false;
   }
   return true;
 }
