@@ -4,7 +4,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
-#include <bit>
 #include <string>
 #include <cstring>
 #include <vector>
@@ -180,11 +179,21 @@ bool EncodePng(const uint8_t* rgba, int width, int height, std::string* png) {
 }
 
 uint8_t mask_shift(DWORD mask) {
-  return mask ? static_cast<uint8_t>(std::countr_zero(mask)) : 0;
+  uint8_t shift = 0;
+  if (mask) {
+    while (!(mask & 1)) { mask >>= 1; ++shift; }
+  }
+  return shift;
+}
+
+uint8_t bit_count(DWORD value) {
+  uint8_t count = 0;
+  while (value) { value &= value - 1; ++count; }
+  return count;
 }
 
 uint8_t scale_sample(DWORD value, DWORD mask) {
-  const DWORD bits = mask ? std::popcount(mask) : 0;
+  const DWORD bits = mask ? bit_count(mask) : 0;
   if (!bits) return 0;
   if (bits <= 8)
     return static_cast<uint8_t>(value * 0xff / ((1u << bits) - 1));
@@ -293,7 +302,7 @@ std::optional<std::string> Clipboard::GetImagePng() {
 
 bool Clipboard::SetImagePng(const std::string& png, std::string* canonical) {
   int width = 0, height = 0, channels = 0;
-  const auto* rgba = stbi_load_from_memory(
+  auto* rgba = stbi_load_from_memory(
       reinterpret_cast<const stbi_uc*>(png.data()), static_cast<int>(png.size()),
       &width, &height, &channels, STBI_rgb_alpha);
   if (!rgba || width <= 0 || height <= 0) {
