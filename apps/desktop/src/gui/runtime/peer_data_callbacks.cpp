@@ -155,6 +155,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
        source_id == runtime->file_feedback_label_ ||
        source_id == runtime->clipboard_label_ ||
        source_id == kClipboardFilesStream ||
+       source_id == kClipboardImageStream ||
        source_id == web_clipboard::kStream))
     return;
   // MiniRTC reports the browser's reliable control channel as data-stream.
@@ -167,6 +168,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
   if (source_id == kClipboardFilesStream) {
     runtime->clipboard_.ReceiveFiles(data, size, remote_id, handler);
+    return;
+  }
+  if (source_id == kClipboardImageStream) {
+    runtime->clipboard_.ReceiveImage(data, size, remote_id, handler);
     return;
   }
   if (source_id == runtime->file_label_) {
