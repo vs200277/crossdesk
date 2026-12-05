@@ -49,6 +49,8 @@ public:
   void ReceiveNativeText(const char* data, size_t size, const std::string& remote,
                          PeerEventHandler& source,
                          const std::shared_ptr<gui_detail::RemoteSession>& viewer);
+  void ReceiveImage(const char* data, size_t size, const std::string& remote_id,
+                    PeerEventHandler* source);
   void ApplyPendingRemoteText();
   // UI thread only. Write to the OS clipboard without broadcasting to peers.
   bool SetLocalTextWithoutSync(std::string text);
@@ -96,6 +98,12 @@ private:
   int SendNativeText(const std::string& remote, PeerEventHandler* events, const std::string& text,
                      const std::function<int(std::string_view)>& send);
   int SendToViewer(const gui_detail::RemoteSession& viewer, const std::string& text);
+  void SendImageToPeers(const std::string& png);
+  void SendImageToControllers(const std::string& png);
+  void ApplyPendingImage();
+  bool SetLocalImageWithoutSync(const std::string& png, std::string* canonical);
+  void ResetImageAssembly();
+  void ResetImageAssemblyLocked();  // pending_mutex_ held
   void ReportTextError(const std::string& remote, size_t bytes, size_t limit);
   void SendToPeers(const std::string& text);
   void SendDeferredLocalText();
@@ -118,6 +126,19 @@ private:
   std::function<bool()> pending_allowed_;
   std::string last_text_;
   size_t oversized_text_bytes_ = 0;
+  // Image clipboard state. UI thread except for the pending slot, which
+  // mirrors the text pipeline under pending_mutex_.
+  std::optional<std::string> last_image_;
+  std::optional<std::string> pending_remote_image_;
+  std::string pending_image_remote_id_;
+  std::weak_ptr<gui_detail::RemoteSession> pending_image_session_;
+  uint64_t pending_image_generation_ = 0;
+  std::function<bool()> pending_image_allowed_;
+  // In-order chunk assembly for the clipboard_images stream. One value at a
+  // time, keyed by source: a new source or generation resets progress.
+  std::string image_assembly_;
+  uint32_t image_assembly_total_ = 0;
+  std::string image_assembly_remote_;
   // UI thread only. Retain the destination of a local copy while its stream
   // window is unfocused; last_text_ holds the latest value to send on return.
   std::weak_ptr<gui_detail::RemoteSession> deferred_local_session_;
